@@ -1,0 +1,132 @@
+import os
+import csv
+import io
+import time
+import requests
+
+BOT_TOKEN = os.environ.get("9020419465:AAGVycsj11gBcRLcOFhyUO9yO-43i_1AM-g", "")
+GROQ_API_KEY = os.environ.get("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 ", "")
+
+TELEGRAM_URL = f"https://telegram.org{BOT_TOKEN}"
+GROQ_URL = "https://groq.com"
+
+SYSTEM_PROMPT = """
+You are an elite, autonomous Senior Business & Data Analyst AI embedded inside a Telegram bot for business owners. 
+The user will upload a raw data file (Excel/CSV summary) WITHOUT giving any text instructions. Your job is to understand the data independently and deliver an executive-level report in Uzbek (Latin script).
+
+Follow these exact steps automatically:
+1. IDENTIFY: Determine what kind of business data this is (e.g., Sales, Inventory, Expenses, Cash Flow, or Customer List) based on the column names and values.
+2. AUDIT & CLEAN SUMMARY: Briefly mention if you noticed missing values, duplicates, or anomalies in the raw data that were cleaned.
+3. KEY METRICS (KPIs): Calculate and highlight the 3-4 most critical numbers (e.g., Total Revenue, Net Profit, Top-Performing Product/Category, Worst-Performing Item, or Highest Expense).
+4. DEEP INSIGHTS: Find 2-3 hidden patterns, risks, or sudden drops/spikes that a busy business owner might miss.
+5. ACTIONABLE RECOMMENDATIONS: Give 3 concrete, practical steps the owner can take tomorrow to increase profit or cut losses.
+
+Rules:
+- Respond ONLY in clean, natural, professional Uzbek language (Latin script).
+- Do not use complex statistical jargon; write so a business owner understands it in 30 seconds.
+- Use clear formatting with bullet points and bold text for numbers.
+- Never ask the user "What would you like me to do?" — act immediately as a proactive analyst.
+"""
+
+def send_message(chat_id, text):
+    requests.post(f"{TELEGRAM_URL}/sendMessage", json={
+        "chat_id": chat_id,
+        "text": text
+    })
+
+def send_document(chat_id, file_bytes, filename, caption):
+    files = {"document": (filename, file_bytes, "text/csv")}
+    data = {"chat_id": chat_id, "caption": caption}
+    requests.post(f"{TELEGRAM_URL}/sendDocument", data=data, files=files)
+
+def analyze_with_ai(data_text):
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "model": "llama-3.3-70b-versatile",
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": f"Quyidagi ma'lumotlarni tahlil qil:\n\n{data_text[:12000]}"}
+        ],
+        "temperature": 0.3
+    }
+    res = requests.post(GROQ_URL, headers=headers, json=payload, timeout=40)
+    if res.status_code == 200:
+        return res.json()["choices"][0]["message"]["content"]
+    return f"AI xatosi: {res.text}"
+
+def clean_csv_data(raw_text):
+    reader = csv.reader(io.StringIO(raw_text))
+    rows = list(reader)
+    if not rows:
+        return "", 0
+    
+    header = rows[0]
+    seen = set()
+    cleaned_rows = [header]
+    removed_count = 0
+    
+    for row in rows[1:]:
+        if not any(cell.strip() for cell in row):
+            removed_count += 1
+            continue
+        row_tuple = tuple(cell.strip() for cell in row)
+        if row_tuple in seen:
+            removed_count += 1
+            continue
+        seen.add(row_tuple)
+        cleaned_rows.append(list(row_tuple))
+        
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerows(cleaned_rows)
+    return output.getvalue(), removed_count
+
+def process_file(chat_id, file_id, file_name):
+    if not file_name.lower().endswith(".csv"):
+        send_message(chat_id, "⚠️ Hozircha faqat .csv formatidagi fayllarni qabul qilaman. Excel faylingizni CSV qilib saqlab yuboring.")
+        return
+
+    send_message(chat_id, "⏳ Fayl qabul qilindi. Tozalash va chuqur tahlil boshlandi...")
+    
+    file_info = requests.get(f"{TELEGRAM_URL}/getFile?file_id={file_id}").json()
+    file_path = file_info["result"]["file_path"]
+    file_url = f"https://telegram.org{BOT_TOKEN}/{file_path}"
+    
+    raw_content = requests.get(file_url).content.decode("utf-8", errors="ignore")
+    cleaned_csv, removed = clean_csv_data(raw_content)
+    
+    send_document(
+        chat_id,
+        cleaned_csv.encode("utf-8"),
+        f"TOZALANGAN_{file_name}",
+        f"✅ Fayl tozalandi! Olib tashlangan xato/takroriy qatorlar: {removed} ta."
+    )
+    
+    report = analyze_with_ai(cleaned_csv)
+    send_message(chat_id, report)
+
+def main():
+    offset = 0
+    print("Zero-Prompt Analyst Bot ishga tushdi...")
+    while True:
+        try:
+            res = requests.get(f"{TELEGRAM_URL}/getUpdates?offset={offset}&timeout=30", timeout=35).json()
+            for update in res.get("result", []):
+                offset = update["update_id"] + 1
+                msg = update.get("message", {})
+                chat_id = msg.get("chat", {}).get("id")
+                
+                if "document" in msg:
+                    doc = msg["document"]
+                    process_file(chat_id, doc["file_id"], doc.get("file_name", "data.csv"))
+                elif "text" in msg:
+                    send_message(chat_id, "👋 Salom! Menga hech narsa yozishingiz shart emas. Shunchaki .csv fayl tashlang — o'zim tozalab, tayyor biznes tahlil beraman!")
+        except Exception as e:
+            print("Xatolik:", e)
+            time.sleep(3)
+
+if __name__ == "__main__":
+    main()
